@@ -52,36 +52,22 @@ jobs:
             echo "asset_url=${asset_url}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Fetch latest local release
-        id: local
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-      
-          response="$(
-            curl --silent --show-error \
-              --header "Authorization: Bearer ${GH_TOKEN}" \
-              --header "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
-              || printf '{}'
-          )"
-      
-          local_tag="$(jq -r '.tag_name // empty' <<< "$response")"
-          echo "tag=${local_tag}" >> "$GITHUB_OUTPUT"
-
-      - name: Compare release tags
+      # Look for this app's own release. The repository's "latest release" can belong to
+      # another app, and its tag carries a "pdx-unlimiter-" prefix.
+      - name: Check for a published release
         id: compare
         env:
-          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
-          LOCAL_TAG: ${{ steps.local.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: pdx-unlimiter-${{ steps.upstream.outputs.tag }}
         run: |
-          if [[ "$UPSTREAM_TAG" == "$LOCAL_TAG" ]]; then
+          set -euo pipefail
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "should_build=false" >> "$GITHUB_OUTPUT"
-            echo "Release ${UPSTREAM_TAG} is already published."
+            echo "Release ${TAG} is already published."
           else
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "A new release is available: ${UPSTREAM_TAG}"
+            echo "A new release is available: ${TAG}"
           fi
 
   build:

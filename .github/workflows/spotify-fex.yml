@@ -1,0 +1,62 @@
+name: Build spotify-fex
+
+on:
+  schedule:
+    - cron: "17 6 1 * *" # 06:17 UTC on the 1st of each month
+  push:
+    paths:
+      - apps/spotify-fex/**
+      - .github/workflows/spotify-fex.yml
+  workflow_dispatch:
+
+concurrency:
+  group: spotify-fex-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build AppImage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools
+          curl -fsSL -o apps/spotify-fex/runtime-aarch64 \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64
+      - name: Build
+        run: apps/spotify-fex/build.sh
+      - name: Check that the download and unpacking work
+        run: |
+          set -euo pipefail
+          XDG_DATA_HOME="$RUNNER_TEMP/data" apps/spotify-fex/work/AppDir/AppRun --fetch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spotify-fex-appimage
+          path: apps/spotify-fex/dist/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish release
+        # Only from the default branch; other branches just build.
+        if: github.ref_name == github.event.repository.default_branch || github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd apps/spotify-fex/dist
+          version="$(cat VERSION)"
+          tag="spotify-fex-$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # The monthly run leaves an existing release alone; changes to the launcher replace it.
+            if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+              gh release upload "$tag" ./*.AppImage SHA256SUMS --clobber
+            fi
+          else
+            gh release create "$tag" ./*.AppImage SHA256SUMS --target "$GITHUB_SHA" \
+              --title "Spotify-FEX $version" \
+              --notes "Launcher for Spotify $version on FEX-Emu (aarch64). Downloads Spotify from Spotify on first run. Built automatically and not test-run."
+          fi
