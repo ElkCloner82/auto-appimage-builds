@@ -1,0 +1,105 @@
+#!/bin/bash
+# Run x86-64 Spotify under FEX-Emu. Needs FEX and a FEX RootFS on the host.
+# This AppImage does not contain Spotify: it downloads it from Spotify on first run.
+#   --install    add to the app menu and open spotify: links with this AppImage
+#   --uninstall  undo --install
+#   --fetch      only download Spotify
+HERE="$(dirname "$(readlink -f "$0")")"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+STORE="$DATA/spotify-fex"
+DESKTOP="$DATA/applications/spotify-fex.desktop"
+ICON="$DATA/icons/hicolor/scalable/apps/spotify-fex.svg"
+REPO=https://repository.spotify.com
+
+note() { echo "spotify-fex: $1" >&2; command -v notify-send >/dev/null && notify-send Spotify "$1"; true; }
+die() { note "$1"; exit 1; }
+refresh() { command -v update-desktop-database >/dev/null && update-desktop-database "$DATA/applications"; true; }
+
+# Print one member of a .deb (an "ar" archive), so that binutils is not needed.
+deb_member() { # file, member-name prefix
+  local off=8 total name size
+  total=$(stat -c %s "$1")
+  while [ "$off" -lt "$total" ]; do
+    name=$(tail -c +$((off + 1)) "$1" | head -c 16)
+    size=$(tail -c +$((off + 49)) "$1" | head -c 10 | tr -d ' ')
+    case "$name" in "$2"*) tail -c +$((off + 61)) "$1" | head -c "$size"; return 0;; esac
+    off=$((off + 60 + size + size % 2))
+  done
+  return 1
+}
+
+download() { # url, sha256, destination
+  curl -fL --retry 3 -o "$3" "$1" && echo "$2  $3" | sha256sum -c --quiet -
+}
+
+# Set SPOTIFY to the unpacked program, downloading it first if this version is not there.
+fetch_spotify() {
+  . "$HERE/spotify.pin" # VERSION CHANNEL FILE SHA256
+  SPOTIFY="$STORE/$VERSION/usr/share/spotify/spotify"
+  [ -x "$SPOTIFY" ] && return
+  mkdir -p "$STORE"
+  exec 9>"$STORE/.lock"
+  flock 9
+  if [ ! -x "$SPOTIFY" ]; then
+    tmp="$(mktemp -d "$STORE/.tmp.XXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
+    if [ -n "${SPOTIFY_FEX_DEB-}" ]; then
+      cp "$SPOTIFY_FEX_DEB" "$tmp/spotify.deb"
+    else
+      note "Downloading Spotify $VERSION (about 180 MB)..."
+      if ! download "$REPO/$FILE" "$SHA256" "$tmp/spotify.deb"; then
+        # Spotify removes old packages, so fall back to the current one on the same channel.
+        entry="$(curl -fsSL "$REPO/dists/$CHANNEL/non-free/binary-amd64/Packages" |
+          awk -v RS= '/(^|\n)Package: spotify-client(\n|$)/')"
+        FILE="$(awk '$1=="Filename:"{print $2}' <<<"$entry")"
+        SHA256="$(awk '$1=="SHA256:"{print $2}' <<<"$entry")"
+        [ -n "$FILE" ] && download "$REPO/$FILE" "$SHA256" "$tmp/spotify.deb" || die "could not download Spotify"
+      fi
+    fi
+    mkdir "$tmp/root"
+    deb_member "$tmp/spotify.deb" data.tar.gz | tar -xz -C "$tmp/root" || die "could not unpack Spotify"
+    [ -x "$tmp/root/usr/share/spotify/spotify" ] || die "the Spotify package has an unexpected layout"
+    rm -rf "${STORE:?}/$VERSION"
+    mv "$tmp/root" "$STORE/$VERSION"
+    rm -rf "$tmp"; trap - EXIT
+    # Drop older versions, unless one of them is running.
+    if ! pgrep -f 'usr/share/spotify/spotify' >/dev/null; then
+      find "$STORE" -mindepth 1 -maxdepth 1 -type d ! -name "$VERSION" -exec rm -rf {} +
+    fi
+  fi
+  exec 9>&-
+}
+
+case "${1-}" in
+  --install)
+    target="${APPIMAGE:-$HERE/AppRun}"
+    case "$target" in *[\"\`\$\\%]*) die "move the AppImage to a path without quotes, backticks, \$, % or backslashes";; esac
+    mkdir -p "$(dirname "$DESKTOP")" "$(dirname "$ICON")"
+    cp "$HERE/spotify-fex.svg" "$ICON"
+    sed "s|^Exec=.*|Exec=\"${target//&/\\&}\" %U|; s|^Icon=.*|Icon=${ICON//&/\\&}|" "$HERE/spotify-fex.desktop" > "$DESKTOP"
+    refresh
+    xdg-mime default spotify-fex.desktop x-scheme-handler/spotify || die "could not register spotify: links"
+    echo "Installed: $DESKTOP"; exit 0;;
+  --uninstall)
+    rm -f "$DESKTOP" "$ICON"; refresh; rm -rf "${STORE:?}"; echo "Removed."; exit 0;;
+  --fetch)
+    fetch_spotify; echo "$SPOTIFY"; exit 0;;
+esac
+
+command -v FEX >/dev/null || die "FEX-Emu is not installed (FEX not found)"
+if [ -z "${FEX_ROOTFS-}" ] && [ -e /usr/share/fex-emu/RootFS/default.ero ]; then
+  export FEX_ROOTFS=/usr/share/fex-emu/RootFS/default.ero
+fi
+fetch_spotify
+
+LOGS="${XDG_STATE_HOME:-$HOME/.local/state}/spotify-fex"
+mkdir -p "$LOGS"
+# Keep the last run's crash details, but never clear them under a running Spotify.
+pgrep -f 'usr/share/spotify/spotify' >/dev/null || rm -f "$LOGS"/crash.* "$LOGS"/exec.log
+
+# Run FEX directly: no shell re-reads the arguments, and binfmt_misc is not involved.
+# FEX itself is aarch64, so its loader says it cannot preload the x86-64 fix; the guest does load it.
+# --jitless: V8's compiler output makes the interface process crash now and then under FEX.
+export CRASHLOG_DIR="$LOGS" LD_LIBRARY_PATH="$HERE/usr/lib/x86_64"
+LD_PRELOAD="$HERE/usr/lib/spotifyfix.so" exec FEX "$SPOTIFY" \
+  --disable-gpu --in-process-gpu --js-flags=--jitless "$@"
